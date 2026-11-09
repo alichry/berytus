@@ -16,25 +16,20 @@ concurrency:
 
 env:
   MOZ_DIR: /Users/runner/work/berytus/mozilla-unified
-  MOZ_DIR_CLOBBER: /home/runner/work/berytus/mozilla-unified/CLOBBER
-  MOZ_DIR_CONFIG: /Users/runner/work/berytus/mozilla-unified/mozconfig
   MOZ_OBJ_DIR: /Users/runner/work/berytus/mozilla-unified/obj-x86_64-apple-darwin
   MOZBUILD_STATE_PATH: /Users/runner/work/berytus/mozbuild
   SCCACHE_DIR: /Users/runner/work/berytus/sccache
   SCCACHE_CACHE_SIZE: 5G
   BERYTUS_TOOLKIT_DIR: /Users/runner/work/berytus/mozilla-unified/toolkit/components/berytus
-  BERYTUS_TOOLKIT_MODULES_DIR: /Users/runner/work/berytus/mozilla-unified/toolkit/components/berytus/modules
   SECRETSTAR_DIR: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar
-  SECRETSTAR_MOZBUILD: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar/moz.build
-  SECRETSTAR_BUILD_DIR1: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar/build
-  SECRETSTAR_BUILD_DIR2: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar/build.worker
-  SECRETSTAR_BUILD_DIR3: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar/public
+  BUILD_OUTPUTS_TARBALL: firefox-build-macos-x86_64-outputs.tar.zst
 
 jobs:
   build:
     runs-on: macos-15-intel # Kernel Version: Darwin 24.6.0
     outputs:
       changeset-rev: ${{ steps.changeset.outputs.rev }}
+      git-rev: ${{ steps.changeset.outputs.git-rev }}
 
     steps:
       - name: Checkout Berytus source
@@ -47,11 +42,11 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          brew install mercurial autoconf nasm yasm node
+          brew install autoconf nasm yasm node
 
       - name: Install Rust and cargo-binstall
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.86.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
 
@@ -67,6 +62,14 @@ jobs:
           REV=$(grep '^changeset:' mozilla-unified/import-changeset.txt | sed 's/changeset:[[:space:]]*//' | cut -d: -f2)
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
           echo "Using mozilla-unified changeset: $REV"
+          GIT_REV=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
+            "https://hg.mozilla.org/releases/mozilla-esr140/json-rev/$REV" | jq -r '.git_commit')
+          if ! echo "$GIT_REV" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Could not resolve a git commit for hg changeset $REV"
+            exit 1
+          fi
+          echo "git-rev=$GIT_REV" >> "$GITHUB_OUTPUT"
+          echo "Using mozilla-firefox/firefox commit: $GIT_REV"
 
       - name: Cache node modules
         uses: actions/cache@v6
@@ -98,9 +101,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-
 
-      - name: Clone mozilla-esr140 at changeset
+      - name: Fetch mozilla-esr140 at changeset
         run: |
-          hg clone --stream https://hg.mozilla.org/releases/mozilla-esr140 -r "${{ steps.changeset.outputs.rev }}" "$MOZ_DIR"
+          git init --quiet "$MOZ_DIR"
+          git -C "$MOZ_DIR" remote add origin https://github.com/mozilla-firefox/firefox
+          git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ steps.changeset.outputs.git-rev }}"
+          git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
 
       - name: Run mach bootstrap
         run: |
@@ -155,21 +161,28 @@ jobs:
               echo "::warning::sccache is not working properly; view above output for details"
           fi
 
-      - name: Save build outputs
-        uses: actions/cache/save@v4
-        env:
-          cache-name: cache-build-outputs
+      - name: Pack build outputs
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          set -o pipefail
+          tar -cf - \
+            "${MOZ_OBJ_DIR#"$MOZ_DIR"/}" \
+            mozconfig \
+            toolkit/components/berytus/modules \
+            browser/extensions/secretstar/moz.build \
+            browser/extensions/secretstar/build \
+            browser/extensions/secretstar/build.worker \
+            browser/extensions/secretstar/public \
+            | zstd -T0 -q -o "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
+
+      - name: Upload build outputs
+        uses: actions/upload-artifact@v7
         with:
-          path: |
-            ${{ env.MOZ_OBJ_DIR }}
-            ${{ env.MOZ_DIR_CLOBBER }}
-            ${{ env.MOZ_DIR_CONFIG }}
-            ${{ env.BERYTUS_TOOLKIT_MODULES_DIR }}
-            ${{ env.SECRETSTAR_MOZBUILD }}
-            ${{ env.SECRETSTAR_BUILD_DIR1 }}
-            ${{ env.SECRETSTAR_BUILD_DIR2 }}
-            ${{ env.SECRETSTAR_BUILD_DIR3 }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/${{ env.BUILD_OUTPUTS_TARBALL }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
       - name: Export mozbuild report from build image
         working-directory: ${{ env.MOZ_DIR }}
@@ -186,7 +199,7 @@ jobs:
           include-hidden-files: true
 
   check-cache:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     needs: build
     timeout-minutes: 10
 
@@ -197,15 +210,15 @@ jobs:
         run: |
           USAGE_JSON=$(gh api repos/${{ github.repository }}/actions/cache/usage)
           USAGE_BYTES=$(echo "$USAGE_JSON" | jq '.active_caches_size_in_bytes')
-          USAGE_GB=$(echo "scale=2; $USAGE_BYTES / 2^30" | bc)
+          USAGE_GB=$(awk -v b="$USAGE_BYTES" 'BEGIN { printf "%.2f", b / 2^30 }')
           echo "Current cache usage: ${USAGE_GB}GiB"
           THRESHOLD=8.5
-          if [ "$(echo "$USAGE_GB >= $THRESHOLD" | bc)" -eq 1 ]; then
+          if awk -v u="$USAGE_GB" -v t="$THRESHOLD" 'BEGIN { exit !(u >= t) }'; then
             echo "::warning::GitHub Actions cache usage is ${USAGE_GB}GiB (threshold: ${THRESHOLD}GiB / 10GiB limit)"
           fi
 
   test:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: build
     timeout-minutes: 120
 
@@ -220,37 +233,35 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          brew install mercurial openssl@3 bc jq
+          brew install openssl@3 bc jq
           brew unlink openssl@1.1
           brew link --force --overwrite openssl@3
           ls -alh /opt/homebrew/bin/openssl || true
           ln -sf "$(brew --prefix openssl@3)/bin/openssl" /opt/homebrew/bin/openssl
           ls -alh /opt/homebrew/bin/openssl || true
 
-      - name: Clone mozilla-esr140 at changeset
+      - name: Fetch mozilla-esr140 at changeset
         run: |
-          hg clone --stream https://hg.mozilla.org/releases/mozilla-esr140 -r "${{ needs.build.outputs.changeset-rev }}" "$MOZ_DIR"
+          git init --quiet "$MOZ_DIR"
+          git -C "$MOZ_DIR" remote add origin https://github.com/mozilla-firefox/firefox
+          git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ needs.build.outputs.git-rev }}"
+          git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
 
       - name: Export Berytus to mozilla-unified
         run: |
           ./port export "$MOZ_DIR"
 
-      - name: Restore build outputs
-        uses: actions/cache/restore@v4
-        env:
-          cache-name: cache-build-outputs
+      - name: Download build outputs
+        uses: actions/download-artifact@v8
         with:
-          path: |
-            ${{ env.MOZ_OBJ_DIR }}
-            ${{ env.MOZ_DIR_CLOBBER }}
-            ${{ env.MOZ_DIR_CONFIG }}
-            ${{ env.BERYTUS_TOOLKIT_MODULES_DIR }}
-            ${{ env.SECRETSTAR_MOZBUILD }}
-            ${{ env.SECRETSTAR_BUILD_DIR1 }}
-            ${{ env.SECRETSTAR_BUILD_DIR2 }}
-            ${{ env.SECRETSTAR_BUILD_DIR3 }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ needs.build.outputs.changeset-rev }}-${{ github.sha }}-${{ github.run_id }}
-          fail-on-cache-miss: true
+          name: ${{ env.BUILD_OUTPUTS_TARBALL }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack build outputs
+        run: |
+          set -o pipefail
+          zstd -dc "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
+          rm "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
 
       - name: Restore mozbuild state
         uses: actions/cache/restore@v4
@@ -335,7 +346,7 @@ jobs:
           ./mach xpcshell-test --verbose-if-fails toolkit/components/extensions/test/xpcshell/test_ext_berytus*
 
   package:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: [build, test]
     timeout-minutes: 30
 
@@ -343,39 +354,33 @@ jobs:
       - name: Checkout Berytus source
         uses: actions/checkout@v5
 
-      - name: Install system dependencies
-        run: |
-          brew install mercurial
-
       - name: Setup Python 3.11
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
-      - name: Clone mozilla-esr140 at changeset
+      - name: Fetch mozilla-esr140 at changeset
         run: |
-          hg clone https://hg.mozilla.org/releases/mozilla-esr140 -r "${{ needs.build.outputs.changeset-rev }}" "$MOZ_DIR"
+          git init --quiet "$MOZ_DIR"
+          git -C "$MOZ_DIR" remote add origin https://github.com/mozilla-firefox/firefox
+          git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ needs.build.outputs.git-rev }}"
+          git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
 
       - name: Export Berytus to mozilla-unified
         run: |
           ./port export "$MOZ_DIR"
 
-      - name: Restore build outputs
-        uses: actions/cache/restore@v4
-        env:
-          cache-name: cache-build-outputs
+      - name: Download build outputs
+        uses: actions/download-artifact@v8
         with:
-          path: |
-            ${{ env.MOZ_OBJ_DIR }}
-            ${{ env.MOZ_DIR_CLOBBER }}
-            ${{ env.MOZ_DIR_CONFIG }}
-            ${{ env.BERYTUS_TOOLKIT_MODULES_DIR }}
-            ${{ env.SECRETSTAR_MOZBUILD }}
-            ${{ env.SECRETSTAR_BUILD_DIR1 }}
-            ${{ env.SECRETSTAR_BUILD_DIR2 }}
-            ${{ env.SECRETSTAR_BUILD_DIR3 }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ needs.build.outputs.changeset-rev }}-${{ github.sha }}-${{ github.run_id }}
-          fail-on-cache-miss: true
+          name: ${{ env.BUILD_OUTPUTS_TARBALL }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack build outputs
+        run: |
+          set -o pipefail
+          zstd -dc "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
+          rm "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
 
       - name: Restore mozbuild state
         uses: actions/cache/restore@v4
@@ -399,20 +404,12 @@ jobs:
           if-no-files-found: error
 
   cleanup:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     needs: [build, test, package]
     if: always()
     timeout-minutes: 20
 
     steps:
-      - name: Delete objdir cache
-        env:
-          GH_TOKEN: ${{ github.token }}
-          cache-name: cache-build-outputs
-        run: |
-          gh cache delete "${{ runner.os }}-build-${{ env.cache-name }}-${{ needs.build.outputs.changeset-rev }}-${{ github.sha }}-${{ github.run_id }}" \
-            --repo "${{ github.repository }}" || true
-
       - name: Prune old sccache entries
         # The sccache cache key incorporates a content hash of mozilla-unified,
         # so every distinct source state creates a new cache entry. Keep the
@@ -424,7 +421,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PREFIX="${{ runner.os }}-build-cache-sccache-"
+          PREFIX="macOS-build-cache-sccache-"
           OLD_KEYS=$(gh cache list \
             --repo "${{ github.repository }}" \
             --key "$PREFIX" \
