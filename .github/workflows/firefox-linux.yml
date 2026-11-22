@@ -3,6 +3,7 @@ name: Firefox with Berytus (Linux)
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -463,3 +464,29 @@ jobs:
           name: firefox-berytus-linux-x86_64
           path: ${{ runner.temp }}/out/*.tar.xz
           if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    needs: package
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: firefox-berytus-linux-x86_64
+          path: ${{ runner.temp }}/dist
+
+      - name: Attach package to release
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mv ./*.tar.xz "firefox-berytus-$TAG-linux-x86_64.tar.xz"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --generate-notes
+          gh release upload "$TAG" "firefox-berytus-$TAG"-* --repo "$GITHUB_REPOSITORY" --clobber
