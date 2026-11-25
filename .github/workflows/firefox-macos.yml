@@ -26,10 +26,14 @@ env:
   BERYTUS_TOOLKIT_DIR: /Users/runner/work/berytus/mozilla-unified/toolkit/components/berytus
   SECRETSTAR_DIR: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar
   BUILD_OUTPUTS_TARBALL: firefox-build-macos-x86_64-outputs.tar.zst
+  MOZBUILD_BUNDLE_TARBALL: firefox-mozbuild-macos-x86_64.tar.zst
 
 jobs:
   build:
     runs-on: macos-15-intel # Kernel Version: Darwin 24.6.0
+    permissions:
+      contents: read
+      packages: write
     outputs:
       changeset-rev: ${{ steps.changeset.outputs.rev }}
       git-rev: ${{ steps.changeset.outputs.git-rev }}
@@ -73,6 +77,8 @@ jobs:
           fi
           echo "git-rev=$GIT_REV" >> "$GITHUB_OUTPUT"
           echo "Using mozilla-firefox/firefox commit: $GIT_REV"
+          REPO_LC=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "mozbuild-bundle=ghcr.io/$REPO_LC/firefox-mozbuild-x86_64-apple-darwin:$REV" >> "$GITHUB_OUTPUT"
 
       - name: Cache node modules
         uses: actions/cache@v6
@@ -111,10 +117,70 @@ jobs:
           git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ steps.changeset.outputs.git-rev }}"
           git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
 
-      - name: Run mach bootstrap
+      - name: Install oras
+        env:
+          ORAS_VERSION: 1.4.0
+        working-directory: ${{ runner.temp }}
         run: |
+          set -euo pipefail
+          base="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}"
+          tarball="oras_${ORAS_VERSION}_darwin_amd64.tar.gz"
+          curl -fsSLO --retry 5 "$base/$tarball"
+          curl -fsSLO --retry 5 "$base/oras_${ORAS_VERSION}_checksums.txt"
+          grep " $tarball\$" "oras_${ORAS_VERSION}_checksums.txt" | shasum -a 256 -c -
+          mkdir -p oras-bin
+          tar -xzf "$tarball" -C oras-bin oras
+          echo "$RUNNER_TEMP/oras-bin" >> "$GITHUB_PATH"
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Mozilla's prebuilt toolchains for a changeset expire about a year after
+      # they were built, so the first copy we get is kept in GHCR.
+      - name: Restore toolchains from GHCR
+        id: bundle
+        run: |
+          set -euo pipefail
+          ref="${{ steps.changeset.outputs.mozbuild-bundle }}"
+          if ! oras manifest fetch "$ref" >/dev/null 2>&1; then
+            echo "Toolchain bundle $ref does not exist yet"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          oras pull "$ref" -o "$RUNNER_TEMP/bundle"
+          mkdir -p "$MOZBUILD_STATE_PATH"
+          zstd -dc "$RUNNER_TEMP/bundle/$MOZBUILD_BUNDLE_TARBALL" | tar -xf - -C "$MOZBUILD_STATE_PATH"
+          rm -rf "$RUNNER_TEMP/bundle"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run mach bootstrap
+        if: steps.bundle.outputs.found != 'true'
+        run: |
+          if [ -x "$MOZBUILD_STATE_PATH/clang/bin/clang" ]; then
+            echo "Toolchains were restored from the Actions cache; skipping bootstrap"
+            exit 0
+          fi
           cd "$MOZ_DIR"
           ./mach --no-interactive bootstrap --application-choice=browser
+
+      - name: Save toolchains to GHCR
+        if: >-
+          steps.bundle.outputs.found != 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # srcdirs holds per-checkout virtualenvs and toolchains holds the
+          # downloaded archives; mach recreates the first and doesn't need the second.
+          tar -C "$MOZBUILD_STATE_PATH" --exclude ./srcdirs --exclude ./toolchains --exclude ./machrc -cf - . \
+            | zstd -T0 -q -o "$MOZBUILD_BUNDLE_TARBALL"
+          ls -lh "$MOZBUILD_BUNDLE_TARBALL"
+          oras push "${{ steps.changeset.outputs.mozbuild-bundle }}" \
+            --artifact-type application/vnd.berytus.mozbuild-toolchains \
+            "$MOZBUILD_BUNDLE_TARBALL:application/zstd"
+          rm "$MOZBUILD_BUNDLE_TARBALL"
 
       - name: Setup MOZBUILD_STATE_PATH
         run: |
