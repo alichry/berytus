@@ -90,16 +90,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-build-${{ env.cache-name }}-
 
-      - name: Cache mozbuild state
-        uses: actions/cache@v6
-        env:
-          cache-name: cache-mozbuild-state
-        with:
-          path: ${{ env.MOZBUILD_STATE_PATH }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-
-
       - name: Cache sccache
         uses: actions/cache@v6
         env:
@@ -158,10 +148,6 @@ jobs:
       - name: Run mach bootstrap
         if: steps.bundle.outputs.found != 'true'
         run: |
-          if [ -x "$MOZBUILD_STATE_PATH/clang/bin/clang" ]; then
-            echo "Toolchains were restored from the Actions cache; skipping bootstrap"
-            exit 0
-          fi
           cd "$MOZ_DIR"
           ./mach --no-interactive bootstrap --application-choice=browser
 
@@ -252,6 +238,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+
+      - name: Save mozbuild state for test and package
+        uses: actions/cache/save@v6
+        env:
+          cache-name: cache-mozbuild-state
+        with:
+          path: ${{ env.MOZBUILD_STATE_PATH }}
+          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-${{ github.sha }}
 
       - name: Export mozbuild report from build image
         working-directory: ${{ env.MOZ_DIR }}
