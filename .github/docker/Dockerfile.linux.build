@@ -16,9 +16,8 @@ RUN set -a && for f in /etc/environment.d/*.conf; do [ -r "$f" ] && . "$f"; done
     cd "$MOZ_DIR/toolkit/components/berytus" && npm run build && \
     cd "$MOZ_DIR/browser/extensions/secretstar" && CI=true npm run build && \
     cd "$MOZ_DIR/browser/extensions/secretstar" && ./moz.build.sh && \
-    cd "$MOZ_DIR" && ./mach build
-
-RUN sccache --show-stats || echo "::warning::sccache --show-stats failed; view above output for details"
+    cd "$MOZ_DIR" && ./mach build && \
+    { "$MOZBUILD_STATE_PATH/sccache/sccache" --show-stats || echo "::warning::sccache --show-stats failed; view above output for details"; }
 
 # Regenerate WPT certificates
 RUN /berytus/regen-wpt-certs.sh

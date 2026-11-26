@@ -55,8 +55,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
 
-      - name: Install cbindgen and sccache
-        run: cargo binstall cbindgen sccache
+      - name: Install cbindgen
+        run: cargo binstall cbindgen
 
       - name: Install Rust target x86_64-apple-darwin
         run: rustup target add x86_64-apple-darwin
@@ -206,11 +206,12 @@ jobs:
           CI=true npm run build
           ./moz.build.sh
           cd ${{ env.MOZ_DIR }}
-          if ! sccache --show-stats; then
+          SCCACHE="$MOZBUILD_STATE_PATH/sccache/sccache"
+          if ! "$SCCACHE" --show-stats; then
               echo "::warning::sccache is not working properly; view above output for details"
           fi
           ./mach build
-          if ! sccache --show-stats; then
+          if ! "$SCCACHE" --show-stats; then
               echo "::warning::sccache is not working properly; view above output for details"
           fi
 
