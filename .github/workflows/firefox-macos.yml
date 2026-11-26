@@ -13,8 +13,6 @@ permissions:
   contents: read
 
 concurrency:
-  # Tag runs get their own group so a later branch push cannot cancel a
-  # queued release build.
   group: ${{ github.workflow }}-${{ github.ref_type == 'tag' && github.ref || 'ci' }}
 
 env:
@@ -127,8 +125,6 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      # Mozilla's prebuilt toolchains for a changeset expire about a year after
-      # they were built, so the first copy we get is kept in GHCR.
       - name: Restore toolchains from GHCR
         id: bundle
         run: |
@@ -158,9 +154,11 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          # srcdirs holds per-checkout virtualenvs and toolchains holds the
-          # downloaded archives; mach recreates the first and doesn't need the second.
-          tar -C "$MOZBUILD_STATE_PATH" --exclude ./srcdirs --exclude ./toolchains --exclude ./machrc -cf - . \
+          tar -C "$MOZBUILD_STATE_PATH" \
+            --exclude ./srcdirs \ # virtualenvs
+            --exclude ./toolchains \ # toolchains tarballs
+            --exclude ./machrc \
+            -cf - . \
             | zstd -T0 -q -o "$MOZBUILD_BUNDLE_TARBALL"
           ls -lh "$MOZBUILD_BUNDLE_TARBALL"
           oras push "${{ steps.changeset.outputs.mozbuild-bundle }}" \
