@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_type == 'tag' && github.ref || 'ci' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 env:
   MOZ_DIR: /Users/runner/work/berytus/mozilla-unified
@@ -35,6 +35,8 @@ jobs:
     outputs:
       changeset-rev: ${{ steps.changeset.outputs.rev }}
       git-rev: ${{ steps.changeset.outputs.git-rev }}
+      mozbuild-bundle: ${{ steps.changeset.outputs.mozbuild-bundle }}
+      build-outputs: ${{ steps.changeset.outputs.build-outputs }}
 
     steps:
       - name: Checkout Berytus source
@@ -63,6 +65,8 @@ jobs:
 
       - name: Read changeset
         id: changeset
+        env:
+          SRC_HASH: ${{ hashFiles('mozilla-unified/**/*', 'port', '.github/workflows/firefox-macos.yml') }}
         run: |
           REV=$(grep '^changeset:' mozilla-unified/import-changeset.txt | sed 's/changeset:[[:space:]]*//' | cut -d: -f2)
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
@@ -77,6 +81,7 @@ jobs:
           echo "Using mozilla-firefox/firefox commit: $GIT_REV"
           REPO_LC=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
           echo "mozbuild-bundle=ghcr.io/$REPO_LC/firefox-mozbuild-x86_64-apple-darwin:$REV" >> "$GITHUB_OUTPUT"
+          echo "build-outputs=ghcr.io/$REPO_LC/firefox-build-outputs-x86_64-apple-darwin:$REV-$SRC_HASH" >> "$GITHUB_OUTPUT"
 
       - name: Cache node modules
         uses: actions/cache@v6
@@ -105,41 +110,15 @@ jobs:
           git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ steps.changeset.outputs.git-rev }}"
           git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
 
-      - name: Install oras
-        env:
-          ORAS_VERSION: 1.4.0
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          base="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}"
-          tarball="oras_${ORAS_VERSION}_darwin_amd64.tar.gz"
-          curl -fsSLO --retry 5 "$base/$tarball"
-          curl -fsSLO --retry 5 "$base/oras_${ORAS_VERSION}_checksums.txt"
-          grep " $tarball\$" "oras_${ORAS_VERSION}_checksums.txt" | shasum -a 256 -c -
-          mkdir -p oras-bin
-          tar -xzf "$tarball" -C oras-bin oras
-          echo "$RUNNER_TEMP/oras-bin" >> "$GITHUB_PATH"
-
-      - name: Log in to GitHub Container Registry
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
-
       - name: Restore toolchains from GHCR
         id: bundle
-        run: |
-          set -euo pipefail
-          ref="${{ steps.changeset.outputs.mozbuild-bundle }}"
-          if ! oras manifest fetch "$ref" >/dev/null 2>&1; then
-            echo "Toolchain bundle $ref does not exist yet"
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          oras pull "$ref" -o "$RUNNER_TEMP/bundle"
-          mkdir -p "$MOZBUILD_STATE_PATH"
-          zstd -dc "$RUNNER_TEMP/bundle/$MOZBUILD_BUNDLE_TARBALL" | tar -xf - -C "$MOZBUILD_STATE_PATH"
-          rm -rf "$RUNNER_TEMP/bundle"
-          echo "found=true" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/mozbuild-toolchains
+        with:
+          bundle: ${{ steps.changeset.outputs.mozbuild-bundle }}
+          path: ${{ env.MOZBUILD_STATE_PATH }}
+          tarball: ${{ env.MOZBUILD_BUNDLE_TARBALL }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          required: 'false'
 
       - name: Run mach bootstrap
         if: steps.bundle.outputs.found != 'true'
@@ -155,8 +134,8 @@ jobs:
         run: |
           set -euo pipefail
           tar -C "$MOZBUILD_STATE_PATH" \
-            --exclude ./srcdirs \ # virtualenvs
-            --exclude ./toolchains \ # toolchains tarballs
+            --exclude ./srcdirs \
+            --exclude ./toolchains \
             --exclude ./machrc \
             -cf - . \
             | zstd -T0 -q -o "$MOZBUILD_BUNDLE_TARBALL"
@@ -229,22 +208,15 @@ jobs:
             browser/extensions/secretstar/public \
             | zstd -T0 -q -o "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
 
-      - name: Upload build outputs
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ runner.temp }}/${{ env.BUILD_OUTPUTS_TARBALL }}
-          archive: false
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
-
-      - name: Save mozbuild state for test and package
-        uses: actions/cache/save@v6
-        env:
-          cache-name: cache-mozbuild-state
-        with:
-          path: ${{ env.MOZBUILD_STATE_PATH }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-${{ github.sha }}
+      - name: Push build outputs to GHCR
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          ls -lh "$BUILD_OUTPUTS_TARBALL"
+          oras push "${{ steps.changeset.outputs.build-outputs }}" \
+            --artifact-type application/vnd.berytus.build-outputs \
+            "$BUILD_OUTPUTS_TARBALL:application/zstd"
+          rm "$BUILD_OUTPUTS_TARBALL"
 
       - name: Export mozbuild report from build image
         working-directory: ${{ env.MOZ_DIR }}
@@ -283,6 +255,9 @@ jobs:
     runs-on: macos-15
     needs: build
     timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
 
     steps:
       - name: Checkout Berytus source
@@ -313,26 +288,28 @@ jobs:
         run: |
           ./port export "$MOZ_DIR"
 
-      - name: Download build outputs
-        uses: actions/download-artifact@v8
+      - name: Restore toolchains from GHCR
+        uses: ./.github/actions/mozbuild-toolchains
         with:
-          name: ${{ env.BUILD_OUTPUTS_TARBALL }}
-          path: ${{ runner.temp }}
-
-      - name: Unpack build outputs
-        run: |
-          set -o pipefail
-          zstd -dc "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
-          rm "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
-
-      - name: Restore mozbuild state
-        uses: actions/cache/restore@v4
-        env:
-          cache-name: cache-mozbuild-state
-        with:
+          bundle: ${{ needs.build.outputs.mozbuild-bundle }}
           path: ${{ env.MOZBUILD_STATE_PATH }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ needs.build.outputs.changeset-rev }}-${{ github.sha }}
-          fail-on-cache-miss: true
+          tarball: ${{ env.MOZBUILD_BUNDLE_TARBALL }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup MOZBUILD_STATE_PATH
+        run: |
+          cat > "$MOZBUILD_STATE_PATH/machrc" << 'EOF'
+          [mach_telemetry]
+          is_enabled = false
+          is_set_up = true
+          EOF
+
+      - name: Pull build outputs from GHCR
+        run: |
+          set -euo pipefail
+          oras pull "${{ needs.build.outputs.build-outputs }}" -o "$RUNNER_TEMP/build-outputs"
+          zstd -dc "$RUNNER_TEMP/build-outputs/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
+          rm -rf "$RUNNER_TEMP/build-outputs"
 
       - name: Regenerate WPT certificates
         working-directory: ${{ env.MOZ_DIR }}/testing/web-platform/tests
@@ -411,6 +388,9 @@ jobs:
     runs-on: macos-15
     needs: [build, test]
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
 
     steps:
       - name: Checkout Berytus source
@@ -432,26 +412,28 @@ jobs:
         run: |
           ./port export "$MOZ_DIR"
 
-      - name: Download build outputs
-        uses: actions/download-artifact@v8
+      - name: Restore toolchains from GHCR
+        uses: ./.github/actions/mozbuild-toolchains
         with:
-          name: ${{ env.BUILD_OUTPUTS_TARBALL }}
-          path: ${{ runner.temp }}
-
-      - name: Unpack build outputs
-        run: |
-          set -o pipefail
-          zstd -dc "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
-          rm "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
-
-      - name: Restore mozbuild state
-        uses: actions/cache/restore@v4
-        env:
-          cache-name: cache-mozbuild-state
-        with:
+          bundle: ${{ needs.build.outputs.mozbuild-bundle }}
           path: ${{ env.MOZBUILD_STATE_PATH }}
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ needs.build.outputs.changeset-rev }}-${{ github.sha }}
-          fail-on-cache-miss: true
+          tarball: ${{ env.MOZBUILD_BUNDLE_TARBALL }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup MOZBUILD_STATE_PATH
+        run: |
+          cat > "$MOZBUILD_STATE_PATH/machrc" << 'EOF'
+          [mach_telemetry]
+          is_enabled = false
+          is_set_up = true
+          EOF
+
+      - name: Pull build outputs from GHCR
+        run: |
+          set -euo pipefail
+          oras pull "${{ needs.build.outputs.build-outputs }}" -o "$RUNNER_TEMP/build-outputs"
+          zstd -dc "$RUNNER_TEMP/build-outputs/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
+          rm -rf "$RUNNER_TEMP/build-outputs"
 
       - name: Package Firefox
         working-directory: ${{ env.MOZ_DIR }}
@@ -466,7 +448,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     needs: package
     permissions:
@@ -487,45 +469,37 @@ jobs:
         run: |
           set -euo pipefail
           mv ./*.dmg "firefox-berytus-$TAG-macos-x86_64.dmg"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --generate-notes
           gh release upload "$TAG" "firefox-berytus-$TAG"-* --repo "$GITHUB_REPOSITORY" --clobber
 
   cleanup:
     runs-on: ubuntu-latest
     needs: [build, test, package]
-    if: always()
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 20
 
     steps:
-      - name: Prune old sccache entries
-        # The sccache cache key incorporates a content hash of mozilla-unified,
-        # so every distinct source state creates a new cache entry. Keep the
-        # one with the most recent activity (max of createdAt and
-        # lastAccessedAt) and delete the rest. Sorting by lastAccessedAt alone
-        # would risk evicting a freshly created entry that hasn't been read
-        # yet; sorting by createdAt alone would risk evicting an old entry
-        # that's still being actively used.
+      - name: Prune superseded cache entries for this ref
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
-          PREFIX="macOS-build-cache-sccache-"
-          OLD_KEYS=$(gh cache list \
-            --repo "${{ github.repository }}" \
-            --key "$PREFIX" \
-            --limit 100 \
-            --json key,createdAt,lastAccessedAt \
-            --jq '
-              map(. + {recency: (if .createdAt > .lastAccessedAt then .createdAt else .lastAccessedAt end)})
-              | sort_by(.recency) | reverse | .[1:] | .[].key
-            ')
-          if [ -z "$OLD_KEYS" ]; then
-            echo "No stale sccache entries to delete"
-            exit 0
-          fi
-          echo "Deleting stale sccache entries:"
-          echo "$OLD_KEYS"
-          while IFS= read -r key; do
-            [ -z "$key" ] && continue
-            gh cache delete "$key" --repo "${{ github.repository }}" || true
-          done <<< "$OLD_KEYS"
+          set -euo pipefail
+          for prefix in macOS-build-cache-sccache- macOS-build-cache-node-modules-; do
+            ids=$(gh cache list \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref "$REF" \
+              --key "$prefix" \
+              --limit 100 \
+              --json id,createdAt,lastAccessedAt \
+              --jq 'map(. + {recency: ([.createdAt, .lastAccessedAt] | max)}) | sort_by(.recency) | reverse | .[1:] | .[].id')
+            if [ -z "$ids" ]; then
+              echo "No superseded $prefix entries on $REF"
+              continue
+            fi
+            for id in $ids; do
+              echo "Deleting $prefix entry $id on $REF"
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+            done
+          done

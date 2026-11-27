@@ -42,7 +42,7 @@ jobs:
         id: tags
         env:
           REV: ${{ steps.changeset.outputs.rev }}
-          SRC_HASH: ${{ hashFiles('mozilla-unified/**/*') }}
+          SRC_HASH: ${{ hashFiles('mozilla-unified/**/*', 'port', '.github/docker/Dockerfile.linux.build', '.github/docker/regen-wpt-certs.sh') }}
         run: |
           REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           DEPS_REPO="ghcr.io/${REPO_LC}/firefox-deps-x86_64-pc-linux-gnu"
@@ -228,7 +228,6 @@ jobs:
   post-build-base:
     runs-on: ubuntu-24.04
     needs: [prepare-context, build-base]
-    if: needs.build-base.result == 'success' || needs.build-base.result == 'skipped'
     permissions:
       packages: read
       actions: write
@@ -257,6 +256,7 @@ jobs:
             # -rw-r--r--    1 ali  staff     0B May 17 13:13 last_log.json
             # -rw-r--r--    1 ali  staff   232K May 16 11:41 profile_build_resources.json
             # -rw-r--r--    1 ali  staff   406K May 16 11:41 warnings.json
+            set -euo pipefail
             echo "Copying mozbuild report"
             cd "$MOZ_DIR"
             ls -alh obj-*/.mozbuild
@@ -353,7 +353,6 @@ jobs:
   post-build-berytus:
     runs-on: ubuntu-24.04
     needs: [prepare-context, build-berytus]
-    if: needs.build-berytus.result == 'success' || needs.build-berytus.result == 'skipped'
     permissions:
       packages: read
       actions: write
@@ -376,6 +375,7 @@ jobs:
           shell: bash
           options: -v ${{ runner.temp }}/out:/dist
           run: |
+            set -euo pipefail
             echo "Copying mozbuild report"
             cd "$MOZ_DIR"
             ls -alh obj-*/.mozbuild
@@ -395,6 +395,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [prepare-context, build-berytus]
     timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
 
     steps:
       - name: Checkout Berytus source
@@ -440,6 +443,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [prepare-context, build-berytus, test]
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
 
     steps:
       - name: Checkout Berytus source
@@ -466,7 +472,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
     needs: package
     permissions:
@@ -487,6 +493,4 @@ jobs:
         run: |
           set -euo pipefail
           mv ./*.tar.xz "firefox-berytus-$TAG-linux-x86_64.tar.xz"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --generate-notes
           gh release upload "$TAG" "firefox-berytus-$TAG"-* --repo "$GITHUB_REPOSITORY" --clobber

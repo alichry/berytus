@@ -47,7 +47,7 @@ jobs:
         id: tags
         env:
           REV: ${{ steps.changeset.outputs.rev }}
-          SRC_HASH: ${{ hashFiles('mozilla-unified/**/*') }}
+          SRC_HASH: ${{ hashFiles('mozilla-unified/**/*', 'port', '.github/docker/Dockerfile.windows.build', '.github/docker/regen-wpt-certs.sh', '.github/docker/mach.cmd') }}
         run: |
           REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           DEPS_REPO="ghcr.io/${REPO_LC}/firefox-deps-x86_64-pc-mingw32"
@@ -239,11 +239,21 @@ jobs:
   post-build-base:
     runs-on: windows-2022
     needs: [prepare-context, build-base]
-    if: needs.build-base.result == 'success' || needs.build-base.result == 'skipped'
     permissions:
       packages: read
       actions: write
     steps:
+      - name: Relocate Docker storage to D drive
+        shell: powershell
+        run: |
+          $configPath = 'C:\ProgramData\docker\config\daemon.json'
+          $dataRoot = 'D:\docker'
+          Stop-Service -Name docker -Force
+          New-Item -ItemType Directory -Force -Path $dataRoot, (Split-Path $configPath) | Out-Null
+          @{ 'data-root' = $dataRoot } | ConvertTo-Json | Set-Content -Path $configPath -Encoding ascii
+          Start-Service -Name docker
+          docker info --format '{{.DockerRootDir}}'
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -371,11 +381,21 @@ jobs:
   post-build-berytus:
     runs-on: windows-2022
     needs: [prepare-context, build-berytus]
-    if: needs.build-berytus.result == 'success' || needs.build-berytus.result == 'skipped'
     permissions:
       packages: read
       actions: write
     steps:
+      - name: Relocate Docker storage to D drive
+        shell: powershell
+        run: |
+          $configPath = 'C:\ProgramData\docker\config\daemon.json'
+          $dataRoot = 'D:\docker'
+          Stop-Service -Name docker -Force
+          New-Item -ItemType Directory -Force -Path $dataRoot, (Split-Path $configPath) | Out-Null
+          @{ 'data-root' = $dataRoot } | ConvertTo-Json | Set-Content -Path $configPath -Encoding ascii
+          Start-Service -Name docker
+          docker info --format '{{.DockerRootDir}}'
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -410,8 +430,22 @@ jobs:
     runs-on: windows-2022
     needs: [prepare-context, build-berytus]
     timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
 
     steps:
+      - name: Relocate Docker storage to D drive
+        shell: powershell
+        run: |
+          $configPath = 'C:\ProgramData\docker\config\daemon.json'
+          $dataRoot = 'D:\docker'
+          Stop-Service -Name docker -Force
+          New-Item -ItemType Directory -Force -Path $dataRoot, (Split-Path $configPath) | Out-Null
+          @{ 'data-root' = $dataRoot } | ConvertTo-Json | Set-Content -Path $configPath -Encoding ascii
+          Start-Service -Name docker
+          docker info --format '{{.DockerRootDir}}'
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -459,8 +493,22 @@ jobs:
     runs-on: windows-2022
     needs: [prepare-context, build-berytus, test]
     timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: read
 
     steps:
+      - name: Relocate Docker storage to D drive
+        shell: powershell
+        run: |
+          $configPath = 'C:\ProgramData\docker\config\daemon.json'
+          $dataRoot = 'D:\docker'
+          Stop-Service -Name docker -Force
+          New-Item -ItemType Directory -Force -Path $dataRoot, (Split-Path $configPath) | Out-Null
+          @{ 'data-root' = $dataRoot } | ConvertTo-Json | Set-Content -Path $configPath -Encoding ascii
+          Start-Service -Name docker
+          docker info --format '{{.DockerRootDir}}'
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -549,7 +597,7 @@ jobs:
           if-no-files-found: warn
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
     needs: package
     permissions:
@@ -574,7 +622,5 @@ jobs:
           if [ -f ./*.installer.exe ]; then
             mv ./*.installer.exe "firefox-berytus-$TAG-windows-x86_64-setup.exe"
           fi
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --generate-notes
           gh release upload "$TAG" "firefox-berytus-$TAG"-* --repo "$GITHUB_REPOSITORY" --clobber
 

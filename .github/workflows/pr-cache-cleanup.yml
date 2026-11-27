@@ -1,0 +1,40 @@
+name: Delete PR caches
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  delete:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Delete every cache entry saved for this PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+          BRANCH_REF: refs/heads/${{ github.event.pull_request.head.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          refs="$PR_REF"
+          # Never touch the default branch's caches, even if it was the PR's head.
+          if [ "$BRANCH_REF" != "$DEFAULT_REF" ]; then
+            refs="$refs $BRANCH_REF"
+          fi
+          for ref in $refs; do
+            ids=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$ref" --limit 100 --json id --jq '.[].id')
+            if [ -z "$ids" ]; then
+              echo "No cache entries on $ref"
+              continue
+            fi
+            for id in $ids; do
+              echo "Deleting cache entry $id on $ref"
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+            done
+          done

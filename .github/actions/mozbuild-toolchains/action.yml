@@ -1,0 +1,84 @@
+name: Restore Mozilla toolchains
+description: >-
+  Installs oras, logs in to ghcr.io, and extracts the changeset's bootstrapped
+  Mozilla toolchains from GHCR into the mozbuild state directory. Mozilla's
+  own copies expire about a year after they were built, so GHCR keeps ours.
+
+inputs:
+  bundle:
+    description: OCI reference of the toolchain bundle.
+    required: true
+  path:
+    description: Directory to extract the toolchains into (MOZBUILD_STATE_PATH).
+    required: true
+  tarball:
+    description: File name of the zstd tarball inside the bundle.
+    required: true
+  token:
+    description: Token used to log in to ghcr.io.
+    required: true
+  required:
+    description: "'true' to fail when the bundle does not exist."
+    default: 'true'
+
+outputs:
+  found:
+    description: "'true' when the bundle existed and was extracted."
+    value: ${{ steps.pull.outputs.found }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install oras
+      shell: bash
+      env:
+        ORAS_VERSION: 1.4.0
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64) arch=amd64 ;;
+          arm64) arch=arm64 ;;
+          *) echo "::error::Unsupported architecture $(uname -m)"; exit 1 ;;
+        esac
+        base="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}"
+        tarball="oras_${ORAS_VERSION}_darwin_${arch}.tar.gz"
+        curl -fsSLO --retry 5 "$base/$tarball"
+        curl -fsSLO --retry 5 "$base/oras_${ORAS_VERSION}_checksums.txt"
+        grep " $tarball\$" "oras_${ORAS_VERSION}_checksums.txt" | shasum -a 256 -c -
+        mkdir -p oras-bin
+        tar -xzf "$tarball" -C oras-bin oras
+        echo "$RUNNER_TEMP/oras-bin" >> "$GITHUB_PATH"
+
+    - name: Log in to GitHub Container Registry
+      shell: bash
+      env:
+        GHCR_TOKEN: ${{ inputs.token }}
+        GHCR_USER: ${{ github.actor }}
+      run: printf '%s' "$GHCR_TOKEN" | "$RUNNER_TEMP/oras-bin/oras" login ghcr.io -u "$GHCR_USER" --password-stdin
+
+    - name: Pull toolchains
+      id: pull
+      shell: bash
+      env:
+        BUNDLE: ${{ inputs.bundle }}
+        STATE_PATH: ${{ inputs.path }}
+        TARBALL: ${{ inputs.tarball }}
+        REQUIRED: ${{ inputs.required }}
+      run: |
+        set -euo pipefail
+        oras="$RUNNER_TEMP/oras-bin/oras"
+        if ! "$oras" manifest fetch "$BUNDLE" >/dev/null 2>&1; then
+          if [ "$REQUIRED" = true ]; then
+            echo "::error::Toolchain bundle $BUNDLE does not exist"
+            exit 1
+          fi
+          echo "Toolchain bundle $BUNDLE does not exist yet"
+          echo "found=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        "$oras" pull "$BUNDLE" -o "$RUNNER_TEMP/bundle"
+        mkdir -p "$STATE_PATH"
+        zstd -dc "$RUNNER_TEMP/bundle/$TARBALL" | tar -xf - -C "$STATE_PATH"
+        rm -rf "$RUNNER_TEMP/bundle"
+        echo "found=true" >> "$GITHUB_OUTPUT"
