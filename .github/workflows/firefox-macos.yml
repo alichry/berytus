@@ -1,0 +1,505 @@
+name: Firefox with Berytus (MacOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  MOZ_DIR: /Users/runner/work/berytus/mozilla-unified
+  MOZ_OBJ_DIR: /Users/runner/work/berytus/mozilla-unified/obj-x86_64-apple-darwin
+  MOZBUILD_STATE_PATH: /Users/runner/work/berytus/mozbuild
+  SCCACHE_DIR: /Users/runner/work/berytus/sccache
+  SCCACHE_CACHE_SIZE: 5G
+  BERYTUS_TOOLKIT_DIR: /Users/runner/work/berytus/mozilla-unified/toolkit/components/berytus
+  SECRETSTAR_DIR: /Users/runner/work/berytus/mozilla-unified/browser/extensions/secretstar
+  BUILD_OUTPUTS_TARBALL: firefox-build-macos-x86_64-outputs.tar.zst
+  MOZBUILD_BUNDLE_TARBALL: firefox-mozbuild-macos-x86_64.tar.zst
+
+jobs:
+  build:
+    runs-on: macos-15-intel # Kernel Version: Darwin 24.6.0
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      changeset-rev: ${{ steps.changeset.outputs.rev }}
+      git-rev: ${{ steps.changeset.outputs.git-rev }}
+      mozbuild-bundle: ${{ steps.changeset.outputs.mozbuild-bundle }}
+      build-outputs: ${{ steps.changeset.outputs.build-outputs }}
+
+    steps:
+      - name: Checkout Berytus source
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install system dependencies
+        run: |
+          brew install autoconf nasm yasm node
+
+      - name: Install Rust and cargo-binstall
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.86.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+
+      - name: Install cbindgen
+        run: cargo binstall cbindgen
+
+      - name: Install Rust target x86_64-apple-darwin
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Read changeset
+        id: changeset
+        env:
+          SRC_HASH: ${{ hashFiles('mozilla-unified/**/*', 'port', '.github/workflows/firefox-macos.yml') }}
+        run: |
+          REV=$(grep '^changeset:' mozilla-unified/import-changeset.txt | sed 's/changeset:[[:space:]]*//' | cut -d: -f2)
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "Using mozilla-unified changeset: $REV"
+          GIT_REV=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
+            "https://hg.mozilla.org/releases/mozilla-esr140/json-rev/$REV" | jq -r '.git_commit')
+          if ! echo "$GIT_REV" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Could not resolve a git commit for hg changeset $REV"
+            exit 1
+          fi
+          echo "git-rev=$GIT_REV" >> "$GITHUB_OUTPUT"
+          echo "Using mozilla-firefox/firefox commit: $GIT_REV"
+          REPO_LC=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "mozbuild-bundle=ghcr.io/$REPO_LC/firefox-mozbuild-x86_64-apple-darwin:$REV" >> "$GITHUB_OUTPUT"
+          echo "build-outputs=ghcr.io/$REPO_LC/firefox-build-outputs-x86_64-apple-darwin:$REV-$SRC_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Cache node modules
+        uses: actions/cache@v6
+        env:
+          cache-name: cache-node-modules
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-build-${{ env.cache-name }}-
+
+      - name: Cache sccache
+        uses: actions/cache@v6
+        env:
+          cache-name: cache-sccache
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-${{ hashFiles('mozilla-unified/**/*') }}
+          restore-keys: |
+            ${{ runner.os }}-build-${{ env.cache-name }}-${{ steps.changeset.outputs.rev }}-
+
+      - name: Fetch mozilla-esr140 at changeset
+        run: |
+          git init --quiet "$MOZ_DIR"
+          git -C "$MOZ_DIR" remote add origin https://github.com/mozilla-firefox/firefox
+          git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ steps.changeset.outputs.git-rev }}"
+          git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
+
+      - name: Restore toolchains from GHCR
+        id: bundle
+        uses: ./.github/actions/mozbuild-toolchains
+        with:
+          bundle: ${{ steps.changeset.outputs.mozbuild-bundle }}
+          path: ${{ env.MOZBUILD_STATE_PATH }}
+          tarball: ${{ env.MOZBUILD_BUNDLE_TARBALL }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          required: 'false'
+
+      - name: Run mach bootstrap
+        if: steps.bundle.outputs.found != 'true'
+        run: |
+          cd "$MOZ_DIR"
+          ./mach --no-interactive bootstrap --application-choice=browser
+
+      - name: Save toolchains to GHCR
+        if: >-
+          steps.bundle.outputs.found != 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          tar -C "$MOZBUILD_STATE_PATH" \
+            --exclude ./srcdirs \
+            --exclude ./toolchains \
+            --exclude ./machrc \
+            -cf - . \
+            | zstd -T0 -q -o "$MOZBUILD_BUNDLE_TARBALL"
+          ls -lh "$MOZBUILD_BUNDLE_TARBALL"
+          oras push "${{ steps.changeset.outputs.mozbuild-bundle }}" \
+            --artifact-type application/vnd.berytus.mozbuild-toolchains \
+            "$MOZBUILD_BUNDLE_TARBALL:application/zstd"
+          rm "$MOZBUILD_BUNDLE_TARBALL"
+
+      - name: Setup MOZBUILD_STATE_PATH
+        run: |
+          mkdir -p "$MOZBUILD_STATE_PATH"
+          cat > "$MOZBUILD_STATE_PATH/machrc" << 'EOF'
+          [mach_telemetry]
+          is_enabled = false
+          is_set_up = true
+          EOF
+
+      - name: Export Berytus to mozilla-unified
+        run: |
+          ./port export "$MOZ_DIR"
+
+      - name: Create mozconfig
+        run: |
+          cat > "$MOZ_DIR/mozconfig" << EOF
+          ac_add_options --enable-application=browser
+          ac_add_options --enable-optimize
+          ac_add_options --disable-debug
+          ac_add_options --with-ccache=sccache
+          ac_add_options --target=x86_64-apple-darwin
+          EOF
+
+      - name: Install Berytus Toolkit Dependencies
+        working-directory: ${{ env.BERYTUS_TOOLKIT_DIR }}
+        run: npm install
+
+      - name: Install Secret* Dependencies
+        working-directory: ${{ env.SECRETSTAR_DIR }}
+        run: npm install
+
+      - name: Build Firefox
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          cd ${{ env.BERYTUS_TOOLKIT_DIR }}
+          npm run build
+          cd ${{ env.SECRETSTAR_DIR }}
+          CI=true npm run build
+          ./moz.build.sh
+          cd ${{ env.MOZ_DIR }}
+          SCCACHE="$MOZBUILD_STATE_PATH/sccache/sccache"
+          if ! "$SCCACHE" --show-stats; then
+              echo "::warning::sccache is not working properly; view above output for details"
+          fi
+          ./mach build
+          if ! "$SCCACHE" --show-stats; then
+              echo "::warning::sccache is not working properly; view above output for details"
+          fi
+
+      - name: Pack build outputs
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          set -o pipefail
+          tar -cf - \
+            "${MOZ_OBJ_DIR#"$MOZ_DIR"/}" \
+            mozconfig \
+            toolkit/components/berytus/modules \
+            browser/extensions/secretstar/moz.build \
+            browser/extensions/secretstar/build \
+            browser/extensions/secretstar/build.worker \
+            browser/extensions/secretstar/public \
+            | zstd -T0 -q -o "$RUNNER_TEMP/$BUILD_OUTPUTS_TARBALL"
+
+      - name: Push build outputs to GHCR
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          ls -lh "$BUILD_OUTPUTS_TARBALL"
+          oras push "${{ steps.changeset.outputs.build-outputs }}" \
+            --artifact-type application/vnd.berytus.build-outputs \
+            "$BUILD_OUTPUTS_TARBALL:application/zstd"
+          rm "$BUILD_OUTPUTS_TARBALL"
+
+      - name: Export mozbuild report from build image
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          mkdir -p "${{ runner.temp }}/out"
+          cp -r obj-*/.mozbuild "${{ runner.temp }}/out"
+
+      - name: Upload mozbuild report artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: "firefox-build-macos-x86_64-mozbuild-report"
+          path: "${{ runner.temp }}/out/.mozbuild"
+          if-no-files-found: error
+          include-hidden-files: true
+
+  check-cache:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 10
+
+    steps:
+      - name: Check cache usage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          USAGE_JSON=$(gh api repos/${{ github.repository }}/actions/cache/usage)
+          USAGE_BYTES=$(echo "$USAGE_JSON" | jq '.active_caches_size_in_bytes')
+          USAGE_GB=$(awk -v b="$USAGE_BYTES" 'BEGIN { printf "%.2f", b / 2^30 }')
+          echo "Current cache usage: ${USAGE_GB}GiB"
+          THRESHOLD=8.5
+          if awk -v u="$USAGE_GB" -v t="$THRESHOLD" 'BEGIN { exit !(u >= t) }'; then
+            echo "::warning::GitHub Actions cache usage is ${USAGE_GB}GiB (threshold: ${THRESHOLD}GiB / 10GiB limit)"
+          fi
+
+  test:
+    runs-on: macos-15
+    needs: build
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout Berytus source
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install system dependencies
+        run: |
+          brew install openssl@3 bc jq
+          brew unlink openssl@1.1
+          brew link --force --overwrite openssl@3
+          ls -alh /opt/homebrew/bin/openssl || true
+          ln -sf "$(brew --prefix openssl@3)/bin/openssl" /opt/homebrew/bin/openssl
+          ls -alh /opt/homebrew/bin/openssl || true
+
+      - name: Fetch mozilla-esr140 at changeset
+        run: |
+          git init --quiet "$MOZ_DIR"
+          git -C "$MOZ_DIR" remote add origin https://github.com/mozilla-firefox/firefox
+          git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ needs.build.outputs.git-rev }}"
+          git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
+
+      - name: Export Berytus to mozilla-unified
+        run: |
+          ./port export "$MOZ_DIR"
+
+      - name: Restore toolchains from GHCR
+        uses: ./.github/actions/mozbuild-toolchains
+        with:
+          bundle: ${{ needs.build.outputs.mozbuild-bundle }}
+          path: ${{ env.MOZBUILD_STATE_PATH }}
+          tarball: ${{ env.MOZBUILD_BUNDLE_TARBALL }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup MOZBUILD_STATE_PATH
+        run: |
+          cat > "$MOZBUILD_STATE_PATH/machrc" << 'EOF'
+          [mach_telemetry]
+          is_enabled = false
+          is_set_up = true
+          EOF
+
+      - name: Pull build outputs from GHCR
+        run: |
+          set -euo pipefail
+          oras pull "${{ needs.build.outputs.build-outputs }}" -o "$RUNNER_TEMP/build-outputs"
+          zstd -dc "$RUNNER_TEMP/build-outputs/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
+          rm -rf "$RUNNER_TEMP/build-outputs"
+
+      - name: Regenerate WPT certificates
+        working-directory: ${{ env.MOZ_DIR }}/testing/web-platform/tests
+        run: |
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          command -v openssl
+          ls -alh "$OPENSSL"
+          echo "Current CA cert validity:"
+          $OPENSSL x509 -in tools/certs/cacert.pem -noout -dates
+          echo "Current Server cert validity:"
+          $OPENSSL x509 -in tools/certs/web-platform.test.pem -noout -dates
+          echo "Extracting Subject Alt Names from existing CA cert..."
+          CA_SAN=$($OPENSSL x509 -in tools/certs/cacert.pem -noout -ext subjectAltName \
+            | tail -1 | sed 's/^[[:space:]]*//')
+          echo "Extracting Name Constraints from existing CA cert..."
+          $OPENSSL x509 -in tools/certs/cacert.pem -noout -ext nameConstraints \
+            | tail +3 | sed 's/^[[:space:]]*//'
+          echo "====="
+          CA_NC=$($OPENSSL x509 -in tools/certs/cacert.pem -noout -ext nameConstraints \
+            | tail +3 | sed 's/^[[:space:]]*//' \
+            | awk '/^DNS:/{printf "permitted;%s\n", $0}')
+          echo "$CA_SAN"
+          echo "======"
+          echo "$CA_NC"
+          echo "Regenerating CA and server certs..."
+          $OPENSSL req -x509 -newkey rsa:2048 \
+            -keyout tools/certs/cacert.key -out tools/certs/cacert.pem \
+            -days 365000 -nodes -subj "/CN=web-platform-tests" \
+            -addext "basicConstraints = critical, CA:TRUE" \
+            -addext "keyUsage = keyCertSign" \
+            -addext "extendedKeyUsage = serverAuth" \
+            -addext "authorityKeyIdentifier = keyid:always, issuer:always" \
+            -addext "subjectAltName = $CA_SAN" \
+            -addext "nameConstraints = $(echo "$CA_NC" | paste -sd',' -)"
+          $OPENSSL req -newkey rsa:2048 \
+            -keyout tools/certs/web-platform.test.key \
+            -out /tmp/wpt.csr \
+            -nodes -subj "/CN=web-platform.test" \
+            -addext "basicConstraints=CA:FALSE" \
+            -addext "keyUsage=digitalSignature,nonRepudiation,keyEncipherment" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -addext "subjectAltName=$CA_SAN"
+          $OPENSSL x509 -req -in /tmp/wpt.csr \
+            -CA tools/certs/cacert.pem -CAkey tools/certs/cacert.key \
+            -CAcreateserial -out tools/certs/web-platform.test.pem \
+            -days 365000 \
+            -copy_extensions copy
+          rm -f /tmp/wpt.csr
+          echo "New CA cert validity:"
+          $OPENSSL x509 -in tools/certs/cacert.pem -noout -dates
+          echo "New Server cert validity:"
+          $OPENSSL x509 -in tools/certs/web-platform.test.pem -noout -dates
+
+      - name: Run Web Platform Tests (Berytus)
+        working-directory: ${{ env.MOZ_DIR }}
+        env:
+          MOZ_LOG: berytus_fetch_observer:7,berytus_http_observer:7,berytus_ke:7,berytus_x509:7,berytus_mask_ipc:7,berytus_agent:7
+        run: |
+          ./mach wpt --headless testing/web-platform/tests/berytus
+
+      - name: Run xpcshell tests (Berytus)
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          set -xe
+          touch "${{ env.MOZ_OBJ_DIR }}/CLOBBER"
+          ./mach xpcshell-test --verbose-if-fails --tag berytus
+
+      - name: Run xpcshell tests (Berytus WebExts)
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          set -xe
+          touch "${{ env.MOZ_OBJ_DIR }}/CLOBBER"
+          ./mach xpcshell-test --verbose-if-fails toolkit/components/extensions/test/xpcshell/test_ext_berytus*
+
+  package:
+    runs-on: macos-15
+    needs: [build, test]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout Berytus source
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Fetch mozilla-esr140 at changeset
+        run: |
+          git init --quiet "$MOZ_DIR"
+          git -C "$MOZ_DIR" remote add origin https://github.com/mozilla-firefox/firefox
+          git -C "$MOZ_DIR" fetch --depth 1 --no-tags origin "${{ needs.build.outputs.git-rev }}"
+          git -C "$MOZ_DIR" checkout --quiet --detach FETCH_HEAD
+
+      - name: Export Berytus to mozilla-unified
+        run: |
+          ./port export "$MOZ_DIR"
+
+      - name: Restore toolchains from GHCR
+        uses: ./.github/actions/mozbuild-toolchains
+        with:
+          bundle: ${{ needs.build.outputs.mozbuild-bundle }}
+          path: ${{ env.MOZBUILD_STATE_PATH }}
+          tarball: ${{ env.MOZBUILD_BUNDLE_TARBALL }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup MOZBUILD_STATE_PATH
+        run: |
+          cat > "$MOZBUILD_STATE_PATH/machrc" << 'EOF'
+          [mach_telemetry]
+          is_enabled = false
+          is_set_up = true
+          EOF
+
+      - name: Pull build outputs from GHCR
+        run: |
+          set -euo pipefail
+          oras pull "${{ needs.build.outputs.build-outputs }}" -o "$RUNNER_TEMP/build-outputs"
+          zstd -dc "$RUNNER_TEMP/build-outputs/$BUILD_OUTPUTS_TARBALL" | tar -xf - -C "$MOZ_DIR"
+          rm -rf "$RUNNER_TEMP/build-outputs"
+
+      - name: Package Firefox
+        working-directory: ${{ env.MOZ_DIR }}
+        run: |
+          ./mach package
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: firefox-berytus-macos-x86_64
+          path: ${{ env.MOZ_OBJ_DIR }}/dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    needs: package
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: firefox-berytus-macos-x86_64
+          path: ${{ runner.temp }}/dist
+
+      - name: Attach package to release
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mv ./*.dmg "firefox-berytus-$TAG-macos-x86_64.dmg"
+          gh release upload "$TAG" "firefox-berytus-$TAG"-* --repo "$GITHUB_REPOSITORY" --clobber
+
+  cleanup:
+    runs-on: ubuntu-latest
+    needs: [build, test, package]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 20
+
+    steps:
+      - name: Prune superseded cache entries for this ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for prefix in macOS-build-cache-sccache- macOS-build-cache-node-modules-; do
+            ids=$(gh cache list \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref "$REF" \
+              --key "$prefix" \
+              --limit 100 \
+              --json id,createdAt,lastAccessedAt \
+              --jq 'map(. + {recency: ([.createdAt, .lastAccessedAt] | max)}) | sort_by(.recency) | reverse | .[1:] | .[].id')
+            if [ -z "$ids" ]; then
+              echo "No superseded $prefix entries on $REF"
+              continue
+            fi
+            for id in $ids; do
+              echo "Deleting $prefix entry $id on $REF"
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+            done
+          done

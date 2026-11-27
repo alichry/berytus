@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if out=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
+            echo "Release $TAG already exists"
+            exit 0
+          fi
+          case "$out" in
+            *"release not found"*)
+              gh release create "$TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft --verify-tag \
+                --title "$TAG" --generate-notes
+              ;;
+            *)
+              echo "$out" >&2
+              exit 1
+              ;;
+          esac
